@@ -1,0 +1,554 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============= AUTH (NextAuth) =============
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String    @unique
+  emailVerified DateTime?
+  image         String?
+  password      String?   // Para email/password auth
+  
+  // Subscription
+  stripeCustomerId       String?   @unique
+  stripeSubscriptionId   String?   @unique
+  stripePriceId          String?
+  stripeCurrentPeriodEnd DateTime?
+  tier                   UserTier  @default(FREE)
+  
+  // Usage tracking
+  apiCalls      Int       @default(0)
+  apiCallsReset DateTime  @default(now())
+  
+  // Relations
+  accounts      Account[]
+  sessions      Session[]
+  follows       Follow[]
+  searches      Search[]
+  alerts        Alert[]
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  @@index([email])
+  @@index([stripeCustomerId])
+}
+
+enum UserTier {
+  FREE
+  PRO
+  BUSINESS
+  ENTERPRISE
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// ============= CORE DATA =============
+model Company {
+  id          String   @id @default(cuid())
+  cnpj        String   @unique
+  
+  // Dados básicos
+  razaoSocial String
+  nomeFantasia String?
+  situacao          String
+  dataSituacao      DateTime?
+  dataAbertura      DateTime
+  capitalSocial     Decimal   @db.Decimal(15, 2)
+  
+  // Classificação
+  naturezaJuridica  String
+  porte             String
+  
+  // Endereço
+  cep           String?
+  logradouro    String?
+  numero        String?
+  complemento   String?
+  bairro        String?
+  municipio     String?
+  uf            String?
+  
+  // Contato
+  email         String?
+  telefone      String?
+  
+  // Score proprietário (calcular depois)
+  riskScore     Int?
+  riskScoreData Json?
+  riskScoreUpdatedAt DateTime?
+  
+  // Cache
+  rawData       Json?
+  lastFetched   DateTime @default(now())
+  
+  // Relations
+  socios        Socio[]
+  follows       Follow[]
+  activities    Activity[]
+  searches      Search[]
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  @@index([cnpj])
+  @@index([razaoSocial])
+  @@index([municipio, uf])
+  @@index([dataAbertura])
+}
+
+model Socio {
+  id              String   @id @default(cuid())
+  companyId       String
+  company         Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  
+  cpfCnpj         String
+  nome            String
+  qualificacao    String
+  dataEntrada     DateTime?
+  
+  createdAt DateTime @default(now())
+  
+  @@index([companyId])
+  @@index([cpfCnpj])
+  @@index([nome])
+}
+
+// ============= SOCIAL FEATURES =============
+model Follow {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  cnpj      String
+  company   Company  @relation(fields: [cnpj], references: [cnpj], onDelete: Cascade)
+  
+  // Preferences
+  emailAlerts    Boolean @default(true)
+  
+  createdAt DateTime @default(now())
+  
+  @@unique([userId, cnpj])
+  @@index([userId])
+  @@index([cnpj])
+}
+
+model Activity {
+  id          String   @id @default(cuid())
+  cnpj        String
+  company     Company  @relation(fields: [cnpj], references: [cnpj], onDelete: Cascade)
+  
+  type        ActivityType
+  title       String
+  description String?
+  data        Json?
+  
+  createdAt   DateTime @default(now())
+  
+  @@index([cnpj])
+  @@index([type])
+  @@index([createdAt])
+}
+
+enum ActivityType {
+  CAPITAL_CHANGE
+  NEW_PARTNER
+  PARTNER_EXIT
+  STATUS_CHANGE
+  ADDRESS_CHANGE
+}
+
+model Alert {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  cnpj      String
+  type      ActivityType
+  data      Json?
+  read      Boolean  @default(false)
+  
+  createdAt DateTime @default(now())
+  
+  @@index([userId, read])
+  @@index([createdAt])
+}
+
+// ============= ANALYTICS =============
+model Search {
+  id          String   @id @default(cuid())
+  userId      String?
+  user        User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  
+  query       String
+  type        SearchType
+  cnpj        String?
+  company     Company? @relation(fields: [cnpj], references: [cnpj], onDelete: SetNull)
+  
+  success     Boolean
+  responseTime Int?   // ms
+  
+  createdAt   DateTime @default(now())
+  
+  @@index([userId])
+  @@index([type])
+  @@index([createdAt])
+}
+
+enum SearchType {
+  CNPJ
+  CEP
+  AI
+  NAME
+}
+
+// ============= B2G (COMPRAS PÚBLICAS) =============
+
+// PNCP - Licitações
+model Licitacao {
+  id                  String   @id @default(cuid())
+  
+  // IDs PNCP
+  sequencialCompra    String   @unique
+  numeroControlePNCP  String?  @unique
+  
+  // Órgão
+  cnpjOrgao           String
+  nomeOrgao           String
+  codigoUASG          String?
+  
+  // Dados da licitação
+  anoCompra           Int
+  numeroCompra        String
+  modalidadeCompra    String
+  situacaoCompra      String
+  
+  // Datas
+  dataPublicacao      DateTime
+  dataAbertura        DateTime?
+  dataEncerramento    DateTime?
+  
+  // Valores
+  valorEstimado       Decimal?  @db.Decimal(15, 2)
+  
+  // Objeto
+  objetoCompra        String    @db.Text
+  
+  // Classificação
+  cnae                String?
+  
+  // Links
+  linkSistemaOrigem   String?
+  
+  // Cache
+  rawData             Json?
+  lastFetched         DateTime  @default(now())
+  
+  // Relations
+  itens               LicitacaoItem[]
+  resultados          LicitacaoResultado[]
+  contratos           Contrato[]
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  @@index([sequencialCompra])
+  @@index([cnpjOrgao])
+  @@index([situacaoCompra])
+  @@index([dataAbertura])
+  @@index([dataEncerramento])
+  @@index([modalidadeCompra])
+  @@index([valorEstimado])
+}
+
+// Itens da Licitação
+model LicitacaoItem {
+  id                  String     @id @default(cuid())
+  licitacaoId         String
+  licitacao           Licitacao  @relation(fields: [licitacaoId], references: [id], onDelete: Cascade)
+  
+  numeroItem          Int
+  codigoItemCatalogo  String?
+  descricaoItem       String     @db.Text
+  quantidade          Decimal    @db.Decimal(15, 4)
+  unidadeMedida       String
+  valorUnitario       Decimal?   @db.Decimal(15, 2)
+  valorTotal          Decimal?   @db.Decimal(15, 2)
+  
+  createdAt DateTime @default(now())
+  
+  @@index([licitacaoId])
+  @@index([codigoItemCatalogo])
+}
+
+// Resultados (Vencedores)
+model LicitacaoResultado {
+  id                  String     @id @default(cuid())
+  licitacaoId         String
+  licitacao           Licitacao  @relation(fields: [licitacaoId], references: [id], onDelete: Cascade)
+  
+  numeroItem          Int
+  
+  // Fornecedor vencedor
+  cnpjFornecedor      String
+  razaoSocialFornecedor String
+  
+  valorFinal          Decimal    @db.Decimal(15, 2)
+  situacao            String
+  
+  createdAt DateTime @default(now())
+  
+  @@index([licitacaoId])
+  @@index([cnpjFornecedor])
+}
+
+// Contratos
+model Contrato {
+  id                  String     @id @default(cuid())
+  
+  // Vínculo com licitação (se houver)
+  licitacaoId         String?
+  licitacao           Licitacao? @relation(fields: [licitacaoId], references: [id], onDelete: SetNull)
+  
+  // IDs
+  numeroContrato      String
+  cnpjOrgao           String
+  nomeOrgao           String
+  
+  // Contratado
+  cnpjContratado      String
+  razaoSocialContratado String
+  
+  // Datas
+  dataAssinatura      DateTime
+  dataVigenciaInicio  DateTime
+  dataVigenciaFim     DateTime
+  
+  // Valores
+  valorInicial        Decimal    @db.Decimal(15, 2)
+  valorFinal          Decimal    @db.Decimal(15, 2)
+  
+  // Objeto
+  objetoContrato      String     @db.Text
+  
+  // Execução (calculado)
+  percentualExecutado Decimal?   @db.Decimal(5, 2)
+  totalPago           Decimal?   @db.Decimal(15, 2)
+  
+  // Cache
+  rawData             Json?
+  lastFetched         DateTime   @default(now())
+  
+  // Relations
+  despesas            Despesa[]
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  @@unique([numeroContrato, cnpjOrgao])
+  @@index([cnpjContratado])
+  @@index([cnpjOrgao])
+  @@index([dataAssinatura])
+  @@index([dataVigenciaFim])
+}
+
+// Despesas (Empenhos/Liquidações/Pagamentos)
+model Despesa {
+  id                  String     @id @default(cuid())
+  
+  // Vínculo com contrato (se identificável)
+  contratoId          String?
+  contrato            Contrato?  @relation(fields: [contratoId], references: [id], onDelete: SetNull)
+  
+  // Favorecido
+  cpfCnpjFavorecido   String
+  nomeFavorecido      String
+  
+  // Órgão
+  codigoOrgao         String
+  nomeOrgao           String
+  
+  // Tipo de fase
+  tipoFase            TipoDespesa
+  dataFase            DateTime
+  valor               Decimal    @db.Decimal(15, 2)
+  
+  // Identificadores
+  numeroEmpenho       String?
+  numeroContrato      String?
+  
+  // Cache
+  rawData             Json?
+  lastFetched         DateTime   @default(now())
+  
+  createdAt DateTime @default(now())
+  
+  @@index([cpfCnpjFavorecido])
+  @@index([tipoFase])
+  @@index([dataFase])
+  @@index([numeroContrato])
+}
+
+enum TipoDespesa {
+  EMPENHO
+  LIQUIDACAO
+  PAGAMENTO
+}
+
+// Sanções (CEIS/CNEP/CEPIM)
+model Sancao {
+  id                  String     @id @default(cuid())
+  
+  // Sancionado
+  cpfCnpj             String
+  nome                String
+  
+  // Tipo de sanção
+  tipoSancao          TipoSancao
+  
+  // Datas
+  dataInicioSancao    DateTime
+  dataFimSancao       DateTime
+  
+  // Órgão sancionador
+  orgaoSancionador    String
+  ufOrgaoSancionador  String?
+  
+  // Detalhes
+  fundamentacaoLegal  String     @db.Text
+  valorMulta          Decimal?   @db.Decimal(15, 2)
+  abrangencia         String
+  
+  // Cache
+  rawData             Json?
+  lastFetched         DateTime   @default(now())
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  @@index([cpfCnpj])
+  @@index([tipoSancao])
+  @@index([dataFimSancao])
+  @@index([dataInicioSancao])
+}
+
+enum TipoSancao {
+  CEIS
+  CNEP
+  CEPIM
+}
+
+// Fornecedores (SICAF)
+model Fornecedor {
+  id                  String     @id @default(cuid())
+  
+  cnpj                String     @unique
+  razaoSocial         String
+  nomeFantasia        String?
+  
+  // Classificação
+  cnae                String
+  porte               PorteFornecedor
+  
+  // Localização
+  municipio           String
+  uf                  String
+  
+  // SICAF
+  situacaoSICAF       String
+  dataHabilitacao     DateTime?
+  
+  // Cache
+  rawData             Json?
+  lastFetched         DateTime   @default(now())
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  @@index([cnpj])
+  @@index([cnae])
+  @@index([uf])
+  @@index([situacaoSICAF])
+}
+
+enum PorteFornecedor {
+  ME
+  EPP
+  DEMAIS
+}
+
+// Risk Score Cache
+model RiskScore {
+  id                  String     @id @default(cuid())
+  
+  cnpj                String     @unique
+  razaoSocial         String
+  
+  // Score
+  status              RiskStatus
+  score               Int        // 0-100
+  
+  // Detalhes
+  sancoesVigentes     Int        @default(0)
+  valorTotalMultas    Decimal    @default(0) @db.Decimal(15, 2)
+  contratosSuspensos  Int        @default(0)
+  
+  // Cache
+  detalhes            Json?
+  
+  calculatedAt        DateTime   @default(now())
+  updatedAt           DateTime   @updatedAt
+  
+  @@index([cnpj])
+  @@index([status])
+  @@index([score])
+}
+
+enum RiskStatus {
+  OK
+  RISCO_MEDIO
+  RISCO_ALTO
+}
